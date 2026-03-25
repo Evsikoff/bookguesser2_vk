@@ -10,10 +10,8 @@ const STREAK_CAP            = 9
 const SAVE_VERSION          = 1
 
 // ===== GLOBAL STATE =====
-let ysdk       = null
-let player     = null
-let payments   = null
-let promoFlags = {}
+let vkBridge   = window.vkBridge
+let isOdnoklassniki = false
 
 let booksData   = []
 let authorsMap  = {}   // id → name
@@ -44,73 +42,62 @@ let energyModalCountdownHandle = null
 let gameplayActive    = false
 let adInProgress      = false
 
-// ===== YANDEX SDK MOCK (for local dev) =====
-function createMockSdk() {
-    let _storage = {}
-    try { _storage = JSON.parse(localStorage.getItem('bg2_mock_storage') || '{}') } catch {}
-    const save = () => { try { localStorage.setItem('bg2_mock_storage', JSON.stringify(_storage)) } catch {} }
-
+// ===== VK BRIDGE MOCK (for local dev) =====
+function createMockVkBridge() {
     return {
-        serverTime:   () => Date.now(),
-        getFlags:     async (opts) => opts?.defaultFlags || {},
-        adv: {
-            showFullscreenAdv: ({ callbacks } = {}) => {
-                // Mock: skip ad instantly
-                setTimeout(() => callbacks?.onClose?.(true), 300)
-            },
-            showRewardedVideo: ({ callbacks } = {}) => {
-                const watched = confirm('Симуляция: посмотреть рекламу за награду?')
-                setTimeout(() => {
-                    if (watched) callbacks?.onRewarded?.()
-                    callbacks?.onClose?.()
-                }, 300)
-            },
+        send: async (method, params) => {
+            console.log(`Mock VK Bridge call: ${method}`, params);
+
+            if (method === 'VKWebAppInit') {
+                return { result: true };
+            }
+
+            if (method === 'VKWebAppShowNativeAds') {
+                return new Promise((resolve, reject) => {
+                    const watched = confirm(`Симуляция рекламы (${params.ad_format}). Посмотрено?`);
+                    if (watched) resolve({ result: true });
+                    else reject({ error_type: 'client_error', error_data: 'cancelled' });
+                });
+            }
+
+            if (method === 'VKWebAppStorageSet') {
+                localStorage.setItem('vk_storage_' + params.key, params.value);
+                return { result: true };
+            }
+
+            if (method === 'VKWebAppStorageGet') {
+                const keys = params.keys || [];
+                const result = keys.map(k => ({
+                    key: k,
+                    value: localStorage.getItem('vk_storage_' + k) || ''
+                }));
+                return { keys: result };
+            }
+
+            if (method === 'VKWebAppShowOrderBox') {
+                return new Promise((resolve, reject) => {
+                    const success = confirm(`Симуляция покупки: ${params.item}. Подтвердить?`);
+                    if (success) resolve({ success: true, order_id: 'mock_order_' + Date.now() });
+                    else reject({ error_type: 'client_error', error_data: 'cancelled' });
+                });
+            }
+
+            return {};
         },
-        features: {
-            LoadingAPI:  { ready: () => {} },
-            GameplayAPI: { start: () => {}, stop: () => {} },
-        },
-    }
-}
-
-function createMockPlayer() {
-    const KEY = 'bg2_player'
-    let _stats = {}, _data = {}
-    try {
-        const saved = JSON.parse(localStorage.getItem(KEY) || '{}')
-        _stats = saved.stats || {}
-        _data  = saved.data  || {}
-    } catch {}
-    const persist = () => {
-        try { localStorage.setItem(KEY, JSON.stringify({ stats: _stats, data: _data })) } catch {}
-    }
-    return {
-        getMode:       () => 'lite',
-        getUniqueID:   () => 'local',
-        getName:       () => 'Local',
-        getStats:      async ()            => ({ ..._stats }),
-        setStats:      async (s)           => { Object.assign(_stats, s); persist() },
-        incrementStats: async (s)          => { for (const k in s) _stats[k] = (_stats[k] || 0) + s[k]; persist() },
-        getData:       async ()            => ({ ..._data }),
-        setData:       async (d, flush)    => { Object.assign(_data, d); persist() },
-    }
-}
-
-function createMockPayments() {
-    return {
-        getCatalog:      async () => [
-            { id: 'energy_100',       title: '100 энергии', price: '90 ян',  priceCurrencyCode: 'YAN', getPriceCurrencyImage: () => null },
-            { id: 'energy_100_promo', title: '100 энергии', price: '45 ян',  priceCurrencyCode: 'YAN', getPriceCurrencyImage: () => null },
-        ],
-        purchase:        async ({ id }) => ({ productID: id }),
-        consumePurchase: async (token)  => {},
-        getPurchases:    async ()       => [],
-    }
+        subscribe: (fn) => {
+            // No-op for mock
+        }
+    };
 }
 
 // ===== INITIALIZATION =====
 async function init() {
     showScreen('screen-app-loading')
+
+    // Detect OK platform
+    const urlParams = new URLSearchParams(window.location.search);
+    const vkClient = urlParams.get('vk_client');
+    isOdnoklassniki = (vkClient === 'ok');
 
     // Load book data in parallel with SDK init
     await Promise.all([
@@ -122,33 +109,8 @@ async function init() {
     // Build search index once data is loaded
     buildSearchIndex()
 
-    // Load player
-    await loadPlayer()
-
-    // Load payments
-    await loadPaymentsModule().catch(e => console.warn('Payments unavailable:', e))
-
-    // Check promo flags
-    const serverTime = ysdk.serverTime()
-    try {
-        const clientFeatures = []
-        try {
-            const payingStatus = player.getPayingStatus?.()
-            if (payingStatus) clientFeatures.push({ name: 'payingStatus', value: payingStatus })
-        } catch {}
-        const getFlagsParams = {
-            defaultFlags: { promostart: '', promostop: '' },
-            clientFeatures,
-        }
-        console.log('[getFlags] calling with params:', JSON.stringify(getFlagsParams))
-        const flags = await ysdk.getFlags(getFlagsParams)
-        console.log('[getFlags] response:', JSON.stringify(flags))
-        promoFlags = flags
-        promoActive = checkPromoActive(flags, serverTime)
-        console.log('[getFlags] promoActive:', promoActive)
-    } catch (e) {
-        console.warn('[getFlags] failed:', e)
-    }
+    // Disable promo for VK
+    promoActive = false
 
     // Load progress
     await loadProgress()
@@ -156,15 +118,15 @@ async function init() {
     // Check energy restore
     await checkEnergyRestore()
 
-    // Check unprocessed purchases (after loadProgress so playerStats is ready)
-    await checkUnprocessedPurchases().catch(() => {})
-
     // Subscribe to pause/resume events
     try {
-        if (ysdk._events) {
-            ysdk.on?.('game_api_pause',  onGamePause)
-            ysdk.on?.('game_api_resume', onGameResume)
-        }
+        vkBridge.subscribe((e) => {
+            if (e.detail.type === 'VKWebAppUpdateConfig') {
+                const configData = e.detail.data;
+                console.log('New screen config:', configData);
+            }
+        });
+
         document.addEventListener('visibilitychange', () => {
             if (document.hidden) onGamePause()
             else onGameResume()
@@ -177,62 +139,30 @@ async function init() {
     // Setup all button handlers
     setupEventListeners()
 
+    // Hide IAP buttons if on OK
+    if (isOdnoklassniki) {
+        const buyBtn = document.getElementById('btn-buy-energy');
+        if (buyBtn) buyBtn.style.display = 'none';
+    }
+
     // Show main screen
     showMainScreen()
-
-    // Signal Yandex that we're ready
-    try { ysdk.features.LoadingAPI.ready() } catch {}
 }
 
 async function initSdk() {
-    try {
-        if (typeof YaGames !== 'undefined') {
-            ysdk = await YaGames.init()
-            console.log('ysdk.environment.i18n.lang:', ysdk.environment.i18n.lang)
-        } else {
-            ysdk = createMockSdk()
-        }
-    } catch (e) {
-        console.warn('SDK init failed, using mock:', e)
-        ysdk = createMockSdk()
+    if (!vkBridge) {
+        console.warn('VK Bridge not found, using mock');
+        vkBridge = createMockVkBridge();
     }
-}
 
-async function loadPlayer() {
     try {
-        if (typeof YaGames !== 'undefined' && ysdk) {
-            player = await ysdk.getPlayer({ signed: false, scopes: false })
-        } else {
-            player = createMockPlayer()
+        const data = await vkBridge.send('VKWebAppInit');
+        if (data.result) {
+            console.log('VK Bridge initialized');
         }
-    } catch (e) {
-        player = createMockPlayer()
+    } catch (error) {
+        console.error('VK Bridge init error:', error);
     }
-}
-
-async function loadPaymentsModule() {
-    try {
-        if (typeof YaGames !== 'undefined' && ysdk) {
-            payments = await ysdk.getPayments({ signed: false })
-        } else {
-            payments = createMockPayments()
-        }
-        await fetchProductPrices()
-    } catch (e) {
-        payments = createMockPayments()
-        await fetchProductPrices()
-    }
-}
-
-async function fetchProductPrices() {
-    try {
-        const catalog = await payments.getCatalog()
-        for (const p of catalog) {
-            if (p.id === 'energy_100')       energyProduct     = p
-            if (p.id === 'energy_100_promo') energyProductPromo = p
-        }
-        updateBuyButtonPrice()
-    } catch {}
 }
 
 // ===== BOOK DATA =====
@@ -250,71 +180,81 @@ async function loadAuthorsData() {
 
 // ===== PROGRESS SAVE / LOAD =====
 async function loadProgress() {
-    let cloudStats = null, cloudData = null
-    let localStats = null, localData = null
+    let cloudState = null
+    let localState = null
 
-    // Try cloud
+    // Try cloud (VK Storage)
     try {
-        cloudStats = await player.getStats()
-        cloudData  = await player.getData()
-    } catch {}
+        const data = await vkBridge.send('VKWebAppStorageGet', { keys: ['gameState'] });
+        if (data.keys) {
+            const stateStr = data.keys.find(k => k.key === 'gameState')?.value;
+            if (stateStr) {
+                cloudState = JSON.parse(stateStr);
+            }
+        }
+    } catch (e) {
+        console.warn('Failed to load from VK storage:', e);
+    }
 
     // Try local backup
     try {
-        const ls = localStorage.getItem('bg2_stats')
-        const ld = localStorage.getItem('bg2_data')
-        if (ls) localStats = JSON.parse(ls)
-        if (ld) localData  = JSON.parse(ld)
+        const ls = localStorage.getItem('bg2_gameState')
+        if (ls) localState = JSON.parse(ls)
     } catch {}
 
     // Decide which source to use
-    const hasCloud = cloudStats && typeof cloudStats.journeysCount !== 'undefined'
-    const src = hasCloud ? { stats: cloudStats, data: cloudData } : { stats: localStats, data: localData }
+    const src = cloudState || localState
 
-    if (src.stats) {
-        playerStats.scoreTotal       = src.stats.scoreTotal       || 0
-        playerStats.journeysCount    = src.stats.journeysCount    || 0
-        playerStats.winStreakCurrent = src.stats.winStreakCurrent  || 0
-        playerStats.winStreakMax     = src.stats.winStreakMax      || 0
-        playerStats.energy           = src.stats.energy           ?? 30
+    if (src) {
+        if (src.stats) {
+            playerStats.scoreTotal       = src.stats.scoreTotal       || 0
+            playerStats.journeysCount    = src.stats.journeysCount    || 0
+            playerStats.winStreakCurrent = src.stats.winStreakCurrent  || 0
+            playerStats.winStreakMax     = src.stats.winStreakMax      || 0
+            playerStats.energy           = src.stats.energy           ?? 30
+        }
+        if (src.data) {
+            playerData.saveVersion              = src.data.saveVersion              || SAVE_VERSION
+            playerData.firstLaunchAt            = src.data.firstLaunchAt            || 0
+            playerData.lastEnergyRestoreTimestamp = src.data.lastEnergyRestoreTimestamp || 0
+            playerData.playedBookIds            = src.data.playedBookIds            || []
+            playerData.currentRound             = src.data.currentRound             || null
+        }
     } else {
         // First launch
         playerStats.energy = 30
-        playerData.firstLaunchAt = ysdk.serverTime()
-        playerData.lastEnergyRestoreTimestamp = ysdk.serverTime()
+        playerData.firstLaunchAt = Date.now()
+        playerData.lastEnergyRestoreTimestamp = Date.now()
         await saveProgress()
-        return
-    }
-
-    if (src.data) {
-        playerData.saveVersion              = src.data.saveVersion              || SAVE_VERSION
-        playerData.firstLaunchAt            = src.data.firstLaunchAt            || 0
-        playerData.lastEnergyRestoreTimestamp = src.data.lastEnergyRestoreTimestamp || 0
-        playerData.playedBookIds            = src.data.playedBookIds            || []
-        playerData.currentRound             = src.data.currentRound             || null
     }
 }
 
 async function saveProgress() {
-    const stats = { ...playerStats }
-    const data  = { ...playerData }
+    const state = {
+        stats: { ...playerStats },
+        data:  { ...playerData }
+    }
+    const stateString = JSON.stringify(state);
 
-    // Cloud
+    // Cloud (VK Storage)
     try {
-        await player.setStats(stats)
-        await player.setData(data, true)
-    } catch {}
+        await vkBridge.send('VKWebAppStorageSet', {
+            key: 'gameState',
+            value: stateString
+        });
+    } catch (e) {
+        console.warn('Failed to save to VK storage:', e);
+    }
 
     // Local backup
     try {
-        localStorage.setItem('bg2_stats', JSON.stringify(stats))
-        localStorage.setItem('bg2_data',  JSON.stringify(data))
+        localStorage.setItem('bg2_gameState', stateString)
     } catch {}
 }
 
 // ===== ENERGY =====
 async function checkEnergyRestore() {
-    const now = ysdk.serverTime()
+    const now = Date.now()
     const elapsed = now - (playerData.lastEnergyRestoreTimestamp || now)
     if (elapsed >= RESTORE_INTERVAL_MS && playerStats.energy < RESTORE_THRESHOLD) {
         playerStats.energy = RESTORE_AMOUNT
@@ -326,7 +266,7 @@ async function checkEnergyRestore() {
 }
 
 function getRestoreCountdown() {
-    const now     = ysdk.serverTime()
+    const now     = Date.now()
     const elapsed = now - (playerData.lastEnergyRestoreTimestamp || now)
     const remaining = Math.max(0, RESTORE_INTERVAL_MS - elapsed)
     const h = Math.floor(remaining / 3_600_000)
@@ -335,24 +275,6 @@ function getRestoreCountdown() {
     return `${String(h).padStart(2,'0')}:${String(m).padStart(2,'0')}:${String(s).padStart(2,'0')}`
 }
 
-// ===== PROMO =====
-function checkPromoActive(flags, serverTime) {
-    const startStr = flags.promostart
-    const stopStr  = flags.promostop
-    if (!startStr || !stopStr) return false
-    try {
-        const tz   = Intl.DateTimeFormat().resolvedOptions().timeZone
-        const date = new Date(serverTime)
-        const parts = new Intl.DateTimeFormat('ru-RU', { timeZone: tz, day: '2-digit', month: '2-digit', year: 'numeric' })
-                          .formatToParts(date)
-        const get = type => parts.find(p => p.type === type)?.value || '01'
-        const cur  = new Date(+get('year'), +get('month') - 1, +get('day'))
-        const parse = str => { const [d,m,y] = str.split('.'); return new Date(+y, +m-1, +d) }
-        return cur >= parse(startStr) && cur <= parse(stopStr)
-    } catch {
-        return false
-    }
-}
 
 // ===== BOOK SELECTION =====
 function selectNextBook() {
@@ -474,13 +396,11 @@ function updateTimerDisplay() {
 function gameplayStart() {
     if (gameplayActive) return
     gameplayActive = true
-    try { ysdk.features.GameplayAPI.start() } catch {}
 }
 
 function gameplayStop() {
     if (!gameplayActive) return
     gameplayActive = false
-    try { ysdk.features.GameplayAPI.stop() } catch {}
 }
 
 function onGamePause() {
@@ -494,39 +414,25 @@ function onGameResume() {
 }
 
 // ===== PURCHASES =====
-async function checkUnprocessedPurchases() {
-    if (!payments) return
+async function buyEnergy() {
+    if (isOdnoklassniki) return;
+
+    // Using energy_100 as the ID (same as in Yandex)
+    const productId = 'energy_100'
     try {
-        const purchases = await payments.getPurchases()
-        let granted = false
-        for (const p of purchases) {
-            if (p.productID === 'energy_100' || p.productID === 'energy_100_promo') {
-                playerStats.energy += PURCHASE_ENERGY
-                granted = true
-                await saveProgress()
-                await payments.consumePurchase(p.purchaseToken)
-            }
-        }
-        if (granted) {
+        const data = await vkBridge.send('VKWebAppShowOrderBox', {
+            type: 'item',
+            item: productId
+        });
+
+        if (data.success) {
+            playerStats.energy += PURCHASE_ENERGY
+            await saveProgress()
             updateEnergyDisplay()
             updateModalEnergyDisplay()
         }
-    } catch {}
-}
-
-async function buyEnergy() {
-    if (!payments) return
-    const productId = promoActive ? 'energy_100_promo' : 'energy_100'
-    try {
-        const purchase = await payments.purchase({ id: productId })
-        playerStats.energy += PURCHASE_ENERGY
-        await saveProgress()
-        try { await payments.consumePurchase(purchase.purchaseToken) } catch {}
-        updateEnergyDisplay()
-        updateModalEnergyDisplay()
-        updateBuyButtonPrice()
     } catch (e) {
-        // User cancelled or purchase failed — not an error
+        // User cancelled or purchase failed
         console.log('Purchase cancelled or failed:', e)
     }
 }
@@ -574,7 +480,7 @@ async function startRound(retryState) {
     currentRound = {
         bookId:        book.id,
         startFraction: fraction,
-        startedAt:     ysdk.serverTime(),
+        startedAt:     Date.now(),
         isRetry:       !!retryState,
     }
 
@@ -748,19 +654,18 @@ function showFullscreenAd() {
         adInProgress = true
         sfx.pause()
         gameplayStop()
-        try {
-            ysdk.adv.showFullscreenAdv({
-                callbacks: {
-                    onClose:  () => { adInProgress = false; sfx.resume(); resolve() },
-                    onError:  (e) => { adInProgress = false; sfx.resume(); resolve() },
-                    onOffline:() => { adInProgress = false; sfx.resume(); resolve() },
-                },
+        vkBridge.send('VKWebAppShowNativeAds', { ad_format: 'interstitial' })
+            .then((data) => {
+                adInProgress = false
+                sfx.resume()
+                resolve()
             })
-        } catch {
-            adInProgress = false
-            sfx.resume()
-            resolve()
-        }
+            .catch((error) => {
+                console.log('Interstitial error:', error);
+                adInProgress = false
+                sfx.resume()
+                resolve()
+            });
     })
 }
 
@@ -768,18 +673,19 @@ function showRewardedVideo(onRewarded) {
     adInProgress = true
     sfx.pause()
     gameplayStop()
-    try {
-        ysdk.adv.showRewardedVideo({
-            callbacks: {
-                onRewarded: () => { onRewarded?.() },
-                onClose:    () => { adInProgress = false; sfx.resume() },
-                onError:    () => { adInProgress = false; sfx.resume() },
-            },
+    vkBridge.send('VKWebAppShowNativeAds', { ad_format: 'reward' })
+        .then((data) => {
+            if (data.result) {
+                onRewarded?.()
+            }
+            adInProgress = false
+            sfx.resume()
         })
-    } catch {
-        adInProgress = false
-        sfx.resume()
-    }
+        .catch((error) => {
+            console.log('Reward video error:', error);
+            adInProgress = false
+            sfx.resume()
+        });
 }
 
 // ===== SCREEN MANAGEMENT =====
@@ -1218,11 +1124,7 @@ function selectBookFromSearch(book) {
 function detectDevice() {
     let isMobile = false
     try {
-        if (ysdk && ysdk.deviceInfo) {
-            isMobile = ysdk.deviceInfo.isMobile() || ysdk.deviceInfo.type === 'mobile' || ysdk.deviceInfo.type === 'tablet'
-        } else {
-            isMobile = /Mobi|Android|iPhone/i.test(navigator.userAgent)
-        }
+        isMobile = /Mobi|Android|iPhone/i.test(navigator.userAgent)
     } catch {
         isMobile = /Mobi|Android|iPhone/i.test(navigator.userAgent)
     }
